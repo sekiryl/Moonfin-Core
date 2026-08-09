@@ -1,0 +1,162 @@
+name: Build iOS (media_kit fork)
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+    paths:
+      - 'lib/**'
+      - 'ios/**'
+      - 'pubspec.yaml'
+      - 'pubspec.lock'
+      - '.github/workflows/build-ios.yml'
+
+permissions:
+  contents: write
+
+env:
+  FLUTTER_VERSION: '3.44.1'
+  # Fixed tag used for the rolling "latest build" release.
+  # This tag is created/updated on every successful build.
+  ROLLING_TAG: ios-latest
+
+jobs:
+  build-ios:
+    runs-on: macos-26
+    timeout-minutes: 60
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # Full history needed so the rolling tag can be force-pushed.
+          fetch-depth: 0
+
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          cache: true
+
+      - name: Select Xcode 26.3
+        run: sudo xcode-select -s /Applications/Xcode_26.3.app/Contents/Developer
+
+      - name: Cache CocoaPods
+        uses: actions/cache@v4
+        with:
+          path: ios/Pods
+          key: pods-${{ hashFiles('ios/Podfile.lock') }}
+          restore-keys: pods-
+
+      - name: Cache SPM packages
+        uses: actions/cache@v4
+        with:
+          path: ~/.swiftpm/cache
+          key: spm-${{ hashFiles('ios/Runner.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved') }}
+          restore-keys: spm-
+
+      - name: Reset project file and wire iOS Xcode project
+        run: |
+          gem install xcodeproj --no-document 2>/dev/null || true
+          git checkout -- ios/Runner.xcodeproj/project.pbxproj
+          ruby ios/scripts/wire_ios_player.rb
+
+      - name: Provision bundled libretro cores
+        run: |
+          chmod +x ios/game_host/fetch_cores.sh ios/game_host/wrap_frameworks.sh
+          ./ios/game_host/fetch_cores.sh
+          ./ios/game_host/wrap_frameworks.sh
+
+      - name: Flutter pub get
+        run: flutter pub get
+
+      - name: Generate Flutter plugin registrant and pre-resolve SPM
+        run: |
+          flutter build ios --config-only --release 2>/dev/null || true
+          cd ios && pod install --repo-update && cd ..
+          xcodebuild \
+            -workspace ios/Runner.xcworkspace \
+            -scheme Runner \
+            -resolvePackageDependencies \
+            -clonedSourcePackagesDirPath ~/.swiftpm/cache \
+            2>&1 | tail -5
+
+      - name: Build unsigned IPA
+        run: |
+          flutter build ipa --release --no-codesign \
+            --dart-define=DISTRIBUTION_CHANNEL=ios_unsigned
+
+      - name: Package IPA
+        id: package
+        run: |
+          VERSION=$(grep '^version:' pubspec.yaml \
+            | sed 's/version:[[:space:]]*//' \
+            | cut -d'+' -f1 \
+            | tr -d '[:space:]')
+          IPA_NAME="Moonfin_iOS_v${VERSION}_unsigned.ipa"
+
+          APP_PATH=$(find build/ios/archive \
+            -type d -path '*/Products/Applications/*.app' | head -1)
+          [ -n "$APP_PATH" ] || { echo "::error::No .app found in archive"; exit 1; }
+
+          TMPDIR=$(mktemp -d)
+          mkdir -p "$TMPDIR/Payload"
+          cp -R "$APP_PATH" "$TMPDIR/Payload/"
+          (cd "$TMPDIR" && zip -qry "$OLDPWD/$IPA_NAME" Payload)
+          rm -rf "$TMPDIR"
+
+          echo "ipa_name=$IPA_NAME" >> "$GITHUB_OUTPUT"
+          echo "version=$VERSION"   >> "$GITHUB_OUTPUT"
+
+      - name: Upload workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ios-ipa
+          path: ${{ steps.package.outputs.ipa_name }}
+          if-no-files-found: error
+
+      # Upsert the rolling release.
+      # - If the tag/release doesn't exist yet, create it.
+      # - If it does exist, delete the old IPA asset and upload the new one.
+      # - The release body always shows the commit that produced this build.
+      - name: Publish to rolling latest release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          IPA="${{ steps.package.outputs.ipa_name }}"
+          VERSION="${{ steps.package.outputs.version }}"
+          TAG="${{ env.ROLLING_TAG }}"
+          SHA="${{ github.sha }}"
+          SHORT_SHA="${SHA:0:7}"
+          BODY="**Latest iOS build** — media_kit (libmpv) fork with full external subtitle support.
+
+          Version \`${VERSION}\` · commit \`${SHORT_SHA}\` · $(date -u '+%Y-%m-%d %H:%M UTC')
+
+          > This is a rolling release. Each successful build replaces the previous IPA.
+          > Sideload with AltStore, SideStore, or Sideloadly."
+
+          # Move the tag to the current commit so the release points at HEAD.
+          git tag -f "$TAG" "$SHA"
+          git push origin "refs/tags/$TAG" --force
+
+          # Create the release if it doesn't exist yet.
+          if ! gh release view "$TAG" --repo "$GITHUB_REPOSITORY" &>/dev/null; then
+            gh release create "$TAG" \
+              --repo "$GITHUB_REPOSITORY" \
+              --title "iOS Latest Build" \
+              --notes "$BODY" \
+              --prerelease
+            echo "Created release $TAG"
+          else
+            # Update the release notes to reflect this build.
+            gh release edit "$TAG" \
+              --repo "$GITHUB_REPOSITORY" \
+              --notes "$BODY"
+          fi
+
+          # Replace the old IPA with the new one.
+          gh release upload "$TAG" "$IPA" \
+            --repo "$GITHUB_REPOSITORY" \
+            --clobber
+
+          echo "✓ Published $IPA to release $TAG"
+          echo "  $(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json url --jq '.url')"
